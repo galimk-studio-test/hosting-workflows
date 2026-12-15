@@ -1,0 +1,64 @@
+name: Deploy site
+description: Publishes a built site to the HERE Studio hosting bucket, or removes one, and refreshes the CDN. Every cloud-specific step of the pipeline lives here.
+
+inputs:
+  source:
+    description: Directory with the built site. Required to publish.
+    required: false
+    default: ''
+  target:
+    description: Prefix to publish under or remove, preview/{siteId} or live/{siteId}
+    required: true
+  mode:
+    description: publish, or remove to delete everything under the target
+    required: false
+    default: publish
+
+runs:
+  using: composite
+  steps:
+    - name: Check the deploy settings
+      shell: bash
+      env:
+        SOURCE: ${{ inputs.source }}
+        TARGET: ${{ inputs.target }}
+        MODE: ${{ inputs.mode }}
+      run: |
+        # The CDN maps only a site name host, such as brave-otter-k7m2q9, to its folder, so anything else would never be served.
+        if [[ ! "$TARGET" =~ ^(preview|live)/[a-z]+-[a-z]+-[a-z0-9]{6}$ ]]; then
+          echo "::error::Invalid target '$TARGET'. Check the APP_STUDIO_SITE_ID repository variable."
+          exit 1
+        fi
+        if [ "$MODE" != publish ] && [ "$MODE" != remove ]; then
+          echo "::error::Invalid mode '$MODE'. Use publish or remove."
+          exit 1
+        fi
+        if [ "$MODE" = publish ] && [ -z "$SOURCE" ]; then
+          echo "::error::Publishing needs the source directory."
+          exit 1
+        fi
+        for name in APP_STUDIO_HOSTING_BUCKET APP_STUDIO_HOSTING_DISTRIBUTION_ID APP_STUDIO_HOSTING_DEPLOY_ROLE_ARN APP_STUDIO_HOSTING_REGION; do
+          if [ -z "${!name}" ]; then
+            echo "::error::The $name organization variable is not set."
+            exit 1
+          fi
+        done
+    - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+      with:
+        role-to-assume: ${{ env.APP_STUDIO_HOSTING_DEPLOY_ROLE_ARN }}
+        aws-region: ${{ env.APP_STUDIO_HOSTING_REGION }}
+    - name: Publish or remove, then invalidate
+      shell: bash
+      env:
+        SOURCE: ${{ inputs.source }}
+        TARGET: ${{ inputs.target }}
+        MODE: ${{ inputs.mode }}
+      run: |
+        if [ "$MODE" = remove ]; then
+          aws s3 rm "s3://$APP_STUDIO_HOSTING_BUCKET/$TARGET/" --recursive --no-progress
+        else
+          # no-cache makes browsers revalidate. CloudFront keeps its own TTL until the invalidation below.
+          # The build controls the output, so a link in it must never be followed to a file outside it.
+          aws s3 sync "$SOURCE" "s3://$APP_STUDIO_HOSTING_BUCKET/$TARGET/" --delete --cache-control no-cache --no-follow-symlinks --no-progress
+        fi
+        aws cloudfront create-invalidation --distribution-id "$APP_STUDIO_HOSTING_DISTRIBUTION_ID" --paths "/$TARGET/*" > /dev/null
